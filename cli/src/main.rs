@@ -1,6 +1,7 @@
 mod build;
 mod config;
 mod packages;
+mod prerender;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn error(message: impl Into<String>) -> Box<dyn std::error::Error> {
@@ -27,6 +28,8 @@ struct Package {
     id: String,
     name: String,
     manifest_path: PathBuf,
+    metadata: serde_json::Value,
+    default_run: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +68,7 @@ fn main() -> ExitCode {
             .map_err(Into::into)
             .and_then(|name| create(&name)),
         [cmd, name] if cmd == "new" => create(name),
-        [cmd] if cmd == "build" => build::assets(packages::Dependencies::Installed),
+        [cmd] if cmd == "build" => build::assets(packages::Dependencies::Installed, true),
         [cmd, args @ ..] if cmd == "esbuild" => packages::esbuild()
             .and_then(|bin| run(Command::new(bin).args(args)).map_err(Into::into)),
         [cmd] if cmd == "dev" => dev(),
@@ -124,7 +127,7 @@ fn create(name: &str) -> Result<()> {
         fs::write(target.join(path), contents)?;
     }
     env::set_current_dir(target)?;
-    if let Err(cause) = build::assets(packages::Dependencies::Installed)
+    if let Err(cause) = build::assets(packages::Dependencies::Installed, true)
         .and_then(|()| run(Command::new("cargo").arg("build")).map_err(Into::into))
     {
         return Err(error(format!(
@@ -142,7 +145,7 @@ fn create(name: &str) -> Result<()> {
 
 // Use the browser navigation runtime from the exact dependency Cargo
 // resolved for this app, including a workspace or locally patched engine.
-fn navigation() -> io::Result<PathBuf> {
+fn project() -> io::Result<(PathBuf, bool, Option<String>)> {
     let output = Command::new("cargo")
         .args([
             "metadata",
@@ -165,17 +168,30 @@ fn navigation() -> io::Result<PathBuf> {
         .iter()
         .find(|node| Some(&node.id) == metadata.resolve.root.as_ref())
         .ok_or_else(|| io::Error::other("Run this command from an application package."))?;
+    let binary = metadata
+        .packages
+        .iter()
+        .find(|p| p.id == root.id)
+        .and_then(|p| p.default_run.clone());
     metadata
         .packages
         .iter()
         .find(|pkg| pkg.name == "rustjx" && root.dependencies.contains(&pkg.id))
-        .and_then(|pkg| pkg.manifest_path.parent())
-        .map(|dir| dir.join("react/navigation.ts"))
+        .and_then(|pkg| {
+            Some((
+                pkg.manifest_path.parent()?.join("react/navigation.ts"),
+                pkg.metadata
+                    .pointer("/rustjx/static_html_protocol")
+                    .and_then(|n| n.as_u64())
+                    == Some(1),
+                binary,
+            ))
+        })
         .ok_or_else(|| io::Error::other("This application must depend on rustjx."))
 }
 
 fn dev() -> Result<()> {
-    build::assets(packages::Dependencies::Install)?;
+    build::assets(packages::Dependencies::Install, false)?;
     run(Command::new("cargo").arg("run"))?;
     Ok(())
 }

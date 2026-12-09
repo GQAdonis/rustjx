@@ -17,10 +17,72 @@ impl App {
 
     /// Use an explicit listen address. RUSTJX_ADDR takes precedence at startup.
     pub fn serve_at(self, default_address: &str) -> io::Result<()> {
-        self.run(async {
+        if Self::is_static_build() {
+            return tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(SSR_STACK_SIZE)
+                .enable_all()
+                .build()?
+                .block_on(self.run_static_build());
+        }
+        let app = match std::env::var_os("RUSTJX_STATIC_DIR") {
+            Some(dir) => self.with_static_dir(dir),
+            None => self,
+        };
+        app.run(async {
             let (listener, url) = bind_configured(default_address).await?;
             Ok(Some((listener, url, shutdown_signal()?)))
         })
+    }
+
+    /// True when the CLI is running this executable solely to export HTML.
+    pub fn is_static_build() -> bool {
+        matches!(
+            std::env::args_os()
+                .nth(1)
+                .as_deref()
+                .and_then(std::ffi::OsStr::to_str),
+            Some("--rustjx-build-html" | "--rustjx-prerender")
+        )
+    }
+
+    /// Build-time entry point for custom async hosts. Call before binding a listener.
+    pub async fn run_static_build(self) -> io::Result<()> {
+        let mut args = std::env::args_os().skip(1);
+        let mode = args.next();
+        let automatic = mode.as_deref() == Some(std::ffi::OsStr::new("--rustjx-build-html"));
+        if !automatic && mode.as_deref() != Some(std::ffi::OsStr::new("--rustjx-prerender")) {
+            return Err(io::Error::other("expected a RustJX static build command"));
+        }
+        let usage = "expected --rustjx-prerender DIRECTORY PUBLIC_URL PATH...";
+        let directory = args.next().ok_or_else(|| io::Error::other(usage))?;
+        let url = args
+            .next()
+            .and_then(|s| s.into_string().ok())
+            .ok_or_else(|| io::Error::other(usage))?;
+        let paths: Vec<_> = args
+            .map(|s| {
+                s.into_string()
+                    .map_err(|_| io::Error::other("expected UTF-8 page path"))
+            })
+            .collect::<io::Result<_>>()?;
+        if paths.is_empty() && !automatic {
+            return Err(io::Error::other(usage));
+        }
+        let discovered = if automatic {
+            self.static_paths()
+        } else {
+            Vec::new()
+        };
+        if automatic {
+            std::fs::write(std::path::Path::new(&directory).join("building"), b"")?;
+        }
+        self.export(
+            Url::parse(&url).map_err(io::Error::other)?,
+            paths.into_iter().collect(),
+            discovered.into_iter().collect(),
+            std::path::Path::new(&directory),
+        )
+        .await
     }
 
     /// Run on a private SSR runtime with a caller-owned shutdown future.
@@ -30,6 +92,13 @@ impl App {
         default_address: &str,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
+        if Self::is_static_build() {
+            return tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(SSR_STACK_SIZE)
+                .enable_all()
+                .build()?
+                .block_on(self.run_static_build());
+        }
         self.run(start_until_shutdown(
             bind_configured(default_address),
             shutdown,
@@ -42,6 +111,9 @@ impl App {
         address: impl Into<String>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
+        if Self::is_static_build() {
+            return self.run_static_build().await;
+        }
         self.serve_async(bind_configured(address.into()), shutdown)
             .await
     }

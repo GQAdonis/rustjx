@@ -57,6 +57,16 @@ macro_rules! assets {
     }};
 }
 
+/// Attach CLI-generated HTML to an explicitly constructed application.
+#[macro_export]
+macro_rules! built_html {
+    ($app:expr) => {{
+        let attach: fn($crate::App) -> $crate::App =
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/static-html.rs"));
+        attach($app)
+    }};
+}
+
 /// Create an application with GET routes discovered from app/**/page.tsx.
 /// A sibling page.rs can define a load handler for its page.
 #[macro_export]
@@ -64,6 +74,10 @@ macro_rules! app {
     () => { $crate::app!(@build None) };
     ($lang:expr) => { $crate::app!(@build Some($lang)) };
     (@build $override:expr) => {{
+        #[allow(unused_macros)]
+        macro_rules! __rustjx_built_html {
+            ($app:expr) => { $crate::built_html!($app) };
+        }
         macro_rules! __rustjx_snapshot {
             ($assets:expr, $routes:expr) => {
                 __rustjx_snapshot!($assets, $routes, "en", &[])
@@ -90,6 +104,9 @@ struct PageRoute(String);
 struct PageLocale(String);
 
 pub struct App {
+    file_paths: BTreeSet<String>,
+    pub(crate) built_html: Option<crate::static_pages::BuiltHtml>,
+    pub(crate) static_dir: Option<std::path::PathBuf>,
     #[cfg(feature = "v8")]
     v8: Option<crate::v8_renderer::Pool>,
     pub(crate) default_address: &'static str,
@@ -115,6 +132,9 @@ pub struct App {
 impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
+            file_paths: BTreeSet::new(),
+            built_html: None,
+            static_dir: None,
             #[cfg(feature = "v8")]
             v8: None,
             default_address: "127.0.0.1:3000",
@@ -191,7 +211,7 @@ impl App {
         self
     }
 
-    /// Set the V8 worker count (default one). Each worker compiles the trusted server
+    /// Use ordinary V8 workers for per-request module initialization. Each worker compiles the trusted server
     /// bundle once and runs it in a fresh JavaScript context for every request.
     /// Returns an error if a worker fails to start or the bundle cannot compile.
     #[cfg(feature = "v8")]
@@ -210,6 +230,16 @@ impl App {
             count,
         )?);
         Ok(self)
+    }
+
+    #[doc(hidden)]
+    pub fn with_built_html(
+        mut self,
+        manifest: &'static [u8],
+        files: &'static [(&'static str, &'static [u8])],
+    ) -> Self {
+        self.built_html = Some(crate::static_pages::BuiltHtml { manifest, files });
+        self
     }
 
     /// Maximum simultaneous extracted pages, including data loading and rendering.
@@ -275,10 +305,34 @@ impl App {
         );
     }
 
+    /// Concrete loader-free routes, including known locale variants.
+    pub fn static_paths(&self) -> Vec<String> {
+        let mut paths = BTreeSet::new();
+        for route in &self.file_paths {
+            let rest = route.replace("{locale}", "");
+            if rest.contains(['{', '}']) {
+                continue;
+            }
+            if route.contains("{locale}") {
+                for locale in std::iter::once(&self.lang).chain(&self.supported_locales) {
+                    paths.insert(route.replace("{locale}", locale));
+                }
+            } else {
+                paths.insert(route.clone());
+            }
+        }
+        paths.into_iter().collect()
+    }
+
     #[doc(hidden)]
-    pub fn file_page(self, route: &str) -> Self {
+    pub fn file_page(mut self, route: &str) -> Self {
+        self.file_paths.insert(route.to_owned());
         self.page(route, |page: Page, axum::extract::Path(params): axum::extract::Path<BTreeMap<String, String>>| async move {
-            page.render(serde_json::json!({ "params": params }), Metadata::default()).await
+            let mut response = page.render(serde_json::json!({ "params": params }), Metadata::default()).await;
+            if response.status() == StatusCode::OK {
+                response.extensions_mut().insert(crate::static_pages::RenderedDocument);
+            }
+            response
         })
     }
 
@@ -364,6 +418,14 @@ impl App {
         self
     }
 
+    pub(crate) fn build_id(&self) -> String {
+        self.assets.compatibility_id(
+            &self.schema_version,
+            &self.lang,
+            self.supported_locales.iter().map(String::as_str),
+        )
+    }
+
     /// Build an Axum router. Panics if V8 workers cannot start or the URL is invalid.
     /// Use `try_into_router` to handle startup errors. Boa hosts should configure
     /// their Tokio runtime with `thread_stack_size(rustjx::SSR_STACK_SIZE)`.
@@ -381,18 +443,31 @@ impl App {
             ));
         }
         let assets = self.assets;
+        let build_id = self.build_id();
+        let documents = if std::env::var("RUSTJX_STATIC_HTML").as_deref() == Ok("0") {
+            None
+        } else if let Some(dir) = self.static_dir.as_ref() {
+            Some(crate::static_pages::Documents::open(
+                dir,
+                &public_url,
+                &build_id,
+            )?)
+        } else if let Some(built) = self.built_html {
+            built.documents(&public_url, &build_id)?
+        } else {
+            None
+        };
         let site = Site(Arc::new(Settings {
-            build_id: assets.compatibility_id(
-                &self.schema_version,
-                &self.lang,
-                self.supported_locales.iter().map(String::as_str),
-            ),
+            build_id,
             client_assets: self.client_assets,
             revalidator: self.revalidator,
             #[cfg(feature = "v8")]
             v8: match self.v8 {
-                Some(pool) => pool,
-                None => crate::v8_renderer::Pool::new(assets.server, 1)?,
+                Some(pool) => pool.into(),
+                None if documents.is_some() || assets.server.is_empty() => {
+                    tokio::sync::OnceCell::new()
+                }
+                None => crate::v8_renderer::Pool::from_snapshot(assets.server, 1)?.into(),
             },
             #[cfg(not(feature = "v8"))]
             initialized: Mutex::new(false),
@@ -404,7 +479,6 @@ impl App {
             },
             queue_timeout: self.page_queue_timeout,
             blocking_slots: Arc::new(Semaphore::new(self.page_concurrency)),
-            #[cfg(not(feature = "v8"))]
             bundle: assets.server,
             public_url,
             lang: self.lang,
@@ -412,8 +486,14 @@ impl App {
             metadata: self.metadata,
             client_cache: self.client_cache,
         }));
-        let pages = self
-            .router
+        let router = match documents {
+            Some(documents) => self.router.layer(axum::middleware::from_fn_with_state(
+                documents,
+                crate::static_pages::serve,
+            )),
+            None => self.router,
+        };
+        let pages = router
             .fallback(|page: Page| async move { page.not_found().await })
             .with_state(site.clone());
         Ok(self
@@ -429,14 +509,13 @@ struct Settings {
     client_assets: ClientAssets,
     revalidator: Revalidator,
     #[cfg(feature = "v8")]
-    v8: crate::v8_renderer::Pool,
+    v8: tokio::sync::OnceCell<crate::v8_renderer::Pool>,
     #[cfg(not(feature = "v8"))]
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
     queue_slots: Option<Semaphore>,
     queue_timeout: Duration,
     blocking_slots: Arc<Semaphore>,
-    #[cfg(not(feature = "v8"))]
     bundle: &'static str,
     public_url: Url,
     lang: String,
@@ -449,7 +528,7 @@ struct Settings {
 pub struct Site(Arc<Settings>);
 
 impl Site {
-    fn submit_page(
+    async fn submit_page(
         self,
         html: bool,
         work: impl FnOnce(Option<HtmlWorker>) + Send + 'static,
@@ -462,6 +541,14 @@ impl Site {
         {
             self.0
                 .v8
+                .get_or_try_init(|| async {
+                    let bundle = self.0.bundle;
+                    tokio::task::spawn_blocking(move || {
+                        crate::v8_renderer::Pool::from_snapshot(bundle, 1)
+                    })
+                    .await?
+                })
+                .await?
                 .submit(move |runtime| work(Some(HtmlWorker::V8(runtime))))
         }
         #[cfg(not(feature = "v8"))]
@@ -503,7 +590,7 @@ impl Site {
     }
 }
 
-const PAGE_MEDIA_TYPE: &str = "application/vnd.rustjx.page+json";
+pub(crate) const PAGE_MEDIA_TYPE: &str = "application/vnd.rustjx.page+json";
 
 /// Extract in an Axum page handler alongside Path, Query or other extractors.
 pub struct Page {
@@ -729,6 +816,11 @@ impl Page {
             };
             let response = match result {
                 Ok(mut response) => {
+                    if html_request && self.session_independent && status == StatusCode::OK {
+                        response
+                            .extensions_mut()
+                            .insert(crate::static_pages::RenderedDocument);
+                    }
                     response
                         .headers_mut()
                         .insert(header::VARY, HeaderValue::from_static("Accept"));
@@ -754,7 +846,7 @@ impl Page {
                 }
             }
         };
-        if let Err(error) = dispatcher.submit_page(html_request, execute) {
+        if let Err(error) = dispatcher.submit_page(html_request, execute).await {
             return server_error(error);
         }
         let result = rx.await.unwrap_or_else(server_error);
@@ -821,14 +913,15 @@ mod tests {
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),
             #[cfg(feature = "v8")]
-            v8: crate::v8_renderer::Pool::new(ASSETS.server, 1).unwrap(),
+            v8: crate::v8_renderer::Pool::new(ASSETS.server, 1)
+                .unwrap()
+                .into(),
             #[cfg(not(feature = "v8"))]
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
             queue_slots: Some(Semaphore::new(1)),
             queue_timeout: Duration::from_millis(50),
             blocking_slots: Arc::new(Semaphore::new(1)),
-            #[cfg(not(feature = "v8"))]
             bundle: ASSETS.server,
             public_url: Url::parse("https://example.test").unwrap(),
             lang: "en".into(),
@@ -936,7 +1029,7 @@ mod tests {
             site.clone().submit_page(true, move |_| {
                 entered.send(()).unwrap();
                 stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-            }).unwrap();
+            }).await.unwrap();
             waiting.await.unwrap();
             struct Cancelled(Arc<AtomicUsize>);
             impl Serialize for Cancelled {

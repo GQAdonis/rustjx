@@ -7,6 +7,7 @@ mod metadata;
 mod redirect;
 mod revalidation;
 mod server;
+mod static_pages;
 mod transport;
 #[cfg(feature = "v8")]
 mod v8_renderer;

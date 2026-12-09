@@ -17,29 +17,38 @@ The CLI downloads the pinned standalone esbuild and starter React packages, veri
 
 Open [localhost:3000](http://localhost:3000). To change the home page, edit `app/page.tsx` and restart `cargo rustjx dev`.
 
+## Static HTML generation
+
+With the matching CLI and engine, `cargo rustjx build` generates static HTML by default. It runs the application's production route handlers at build time and embeds the resulting documents in the release executable. Concrete file routes without a Rust loader are discovered automatically, including variants for configured locales. Redirects keep their HTTP redirect behavior. Dev mode renders on request.
+
+For a production origin, set `RUSTJX_PUBLIC_URL=https://example.com` both when building and serving. By default the build uses the configured local server address. The runtime falls back to SSR if the deployment origin or build ID differs. A static GET or HEAD bypasses the page loader and V8. Navigation JSON, query strings, mounted routes and unlisted paths keep their normal behavior.
+
+To render all pages on request, set this top-level option in `.rustjx.config` and rebuild:
+
+```toml
+static_html = false
+```
+
+You can also start an existing executable with `RUSTJX_STATIC_HTML=0` to bypass its static documents. Restart without the override to serve them again.
+
+Use the optional top-level `static_paths = ["/pricing", "/blog/hello"]` list for public, concrete URLs backed by a loader or a parameterized route. A custom loader must use `page.session_independent()` and return a successful document. Keep authentication and visitor-specific redirects outside the exported handler. The generator rejects cookies, no-store responses and variation on request headers other than Accept.
+
+The built-in server handles the build command automatically. A custom Axum host can attach generated HTML with `let app = rustjx::built_html!(app);` and dispatch the CLI before binding its listener:
+
+```rust,ignore
+if rustjx::App::is_static_build() {
+    return app.run_static_build().await;
+}
+let router = app.try_into_router(public_url)?;
+```
+
+For external build pipelines, `app.prerender(public_url, paths, directory).await?` and `app.with_static_dir(directory)` generate and serve a manifest and HTML files alongside the executable.
+
 ## Server-side rendering
 
-RustJX uses embedded V8 by default. `rustjx::app!().serve()` starts one worker that compiles the server bundle once and reuses it across HTML requests. Each request gets a fresh JavaScript context. Client navigation loads JSON without running the renderer.
+The default V8 renderer uses one snapshot worker. It evaluates a deterministic server bundle once and captures its initialized state. Each dynamic HTML request restores a fresh JavaScript context from that state and supplies fresh request props. When embedded static documents are available, the default worker starts on the first request that needs HTML rendering.
 
-For bundles with expensive, deterministic module initialization, enable a V8 startup snapshot.
-
-```rust
-fn main() -> std::io::Result<()> {
-    rustjx::app!().with_v8_snapshot_workers(1)?.serve()
-}
-```
-
-Each worker runs the bundle once at startup. Each HTML request restores its own JavaScript context from that initial state and calls `rustjxRender` with fresh props. The snapshot contains module-level values as they were at startup. Read the current time, generate random values, and construct native resources such as Intl formatters during rendering if they must be fresh or cannot be serialized by V8. Use the ordinary worker mode for bundles that require per-request module initialization.
-
-Snapshot workers give V8 a 48 MiB young-generation limit per isolate so it collects discarded request contexts sooner. The old generation can grow independently for longer-lived objects.
-
-For parallel HTML renders, set the worker count at startup. Each worker owns an isolate and its own compiled bundle, so increasing the count uses more memory. The app's page concurrency limit also applies.
-
-```rust
-fn main() -> std::io::Result<()> {
-    rustjx::app!().with_v8_workers(2)?.serve()
-}
-```
+Module-level values are captured at worker startup. Read the current time, generate random values, and construct native resources such as Intl formatters during rendering when they must be fresh or cannot be serialized by V8. Use `App::with_v8_workers(1)` to run module initialization per request. Use `App::with_v8_snapshot_workers(count)` to set the snapshot worker count explicitly. Each worker owns a V8 isolate. Snapshot workers limit the young generation to 48 MiB per isolate.
 
 The first V8 build downloads a native archive for your target. See the [rusty_v8 build instructions](https://github.com/denoland/rusty_v8#build-v8-from-source) for other targets.
 

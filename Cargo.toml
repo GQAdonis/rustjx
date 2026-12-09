@@ -7,6 +7,9 @@ license = "MIT"
 repository = "https://github.com/RustJX/rustjx"
 readme = "README.md"
 
+[package.metadata.rustjx]
+static_html_protocol = 1
+
 [dependencies]
 boa_engine = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -16,13 +19,13 @@ slab = "0.4"
 socket2 = "0.6"
 thiserror = "2"
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "signal", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "fs", "net", "sync", "signal", "macros"] }
 url = "2"
 percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 v8 = { version = "158.0.0", optional = true }
 
-[dev-dependencies]
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [features]

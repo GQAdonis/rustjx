@@ -84,6 +84,17 @@ async fn v8_isolates_requests_and_keeps_navigation_and_hydration_compatible() {
 }
 
 #[test]
+fn default_worker_initializes_modules_before_serving() {
+    let source = "throw new Error('module init')";
+    let err = app(source)
+        .try_into_router(Url::parse("https://example.test/").unwrap())
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("module init"));
+    assert!(app(source).with_v8_workers(1).is_ok());
+}
+
+#[test]
 fn rejects_empty_pools_and_invalid_scripts_at_startup() {
     assert!(app(BUNDLE).with_v8_workers(0).is_err());
     assert!(app(BUNDLE).with_v8_snapshot_workers(0).is_err());

@@ -222,11 +222,18 @@ fn publish(path: &Path, body: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn assets(dependencies: packages::Dependencies) -> Result<()> {
+pub fn assets(dependencies: packages::Dependencies, production: bool) -> Result<()> {
+    fs::create_dir_all("dist")?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("dist/.rustjx-build.lock")?;
+    lock.lock()?;
     let config = Config::read()?;
     let address = config.address()?;
     let tree = Tree::discover()?;
-    let navigation = crate::navigation()?;
+    let (navigation, supports_static, binary) = crate::project()?;
     let tool = packages::prepare(dependencies)?;
     let modules = env::current_dir()?.join("node_modules");
     let react = packages::installed_version(&modules.join("react"))?;
@@ -262,11 +269,33 @@ pub fn assets(dependencies: packages::Dependencies) -> Result<()> {
         )?;
     }
     let locale = config.i18n.default_locale.as_deref().unwrap_or("en");
+    // Older engines only understand asset generation. Their build output stays compatible.
+    let attached = if supports_static {
+        "__rustjx_built_html!(app)"
+    } else {
+        "app"
+    };
     let snapshot = format!(
-        "__rustjx_snapshot!(({server:?},{client:?},{styles:?},&{:?}), |app| {{\nlet app = app.with_build_address({address:?});\n{}app\n}}, {locale:?}, &{:?})\n",
+        "__rustjx_snapshot!(({server:?},{client:?},{styles:?},&{:?}), |app| {{\nlet app = app.with_build_address({address:?});\n{}{attached}\n}}, {locale:?}, &{:?})\n",
         tree.pages, tree.registrations, config.i18n.supported_locales
     );
+    let attachment = Path::new("dist/static-html.rs");
+    if supports_static {
+        publish(attachment, "|app| app")?;
+    }
     publish(Path::new("dist/assets.rs"), &snapshot)?;
+    if production && supports_static {
+        if config.static_html {
+            let origin =
+                env::var("RUSTJX_PUBLIC_URL").unwrap_or_else(|_| format!("http://{address}"));
+            let built =
+                crate::prerender::generate(binary.as_deref(), &origin, &config.static_paths)?;
+            if !built.is_empty() {
+                publish(attachment, &format!("|app| app{built}"))?;
+            }
+        }
+        crate::prerender::compile(binary.as_deref(), false)?;
+    }
     Ok(())
 }
 

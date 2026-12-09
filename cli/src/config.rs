@@ -4,9 +4,11 @@ use serde::Deserialize;
 
 use crate::{Result, error};
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub static_html: bool,
+    pub static_paths: Vec<String>,
     pub i18n: Locales,
     server: Server,
 }
@@ -23,6 +25,17 @@ pub struct Locales {
 struct Server {
     host: Option<String>,
     port: Option<u16>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            static_html: true,
+            static_paths: Vec::new(),
+            i18n: Locales::default(),
+            server: Server::default(),
+        }
+    }
 }
 
 impl Config {
@@ -89,6 +102,8 @@ mod tests {
     use super::*;
     #[test]
     fn address_and_language_tags() {
+        assert!(Config::parse("").unwrap().static_html);
+        assert!(!Config::parse("static_html = false").unwrap().static_html);
         assert_eq!(
             Config::parse("").unwrap().address().unwrap(),
             "127.0.0.1:3000"
